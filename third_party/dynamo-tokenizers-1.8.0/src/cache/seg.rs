@@ -50,6 +50,10 @@ type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 const CHECKPOINT_BYTES: usize = 112;
 /// Fixed bytes charged per entry.
 const ENTRY_BYTES: usize = 128;
+/// A hit entry whose unmatched tail is at most this many tokens is superseded by the new
+/// entry (the tail is typically just the previous turn's generation prompt, which the next
+/// turn replaces by the assistant message). Longer tails (branches, forks) are kept.
+const SUPERSEDE_TAIL_TOKENS: usize = 1024;
 
 /// Snapshot of segment-cache statistics.
 #[derive(Debug, Clone, Default)]
@@ -133,6 +137,8 @@ impl Inner {
 
 /// A cached prefix found for a request.
 pub struct SegHit {
+    /// Entry the prefix came from.
+    pub entry: u64,
     /// Index into the request's checkpoint list of the deepest cached checkpoint.
     pub checkpoint: usize,
     /// Token ids of the cached entry; the prefix is `tokens[..ntok]`.
@@ -202,6 +208,7 @@ impl SegmentCache {
         drop(g);
         self.hits.fetch_add(1, Ordering::Relaxed);
         Some(SegHit {
+            entry: id,
             checkpoint: i,
             tokens,
             ntok: n as usize,
@@ -210,7 +217,12 @@ impl SegmentCache {
     }
 
     /// Insert the full token ids of a prompt with its checkpoint digests and token counts.
-    pub fn insert(&self, keys: Vec<(Digest, u32)>, tokens: Arc<[TokenIdType]>) {
+    pub fn insert(
+        &self,
+        keys: Vec<(Digest, u32)>,
+        tokens: Arc<[TokenIdType]>,
+        supersede: Option<u64>,
+    ) {
         if keys.is_empty() {
             return;
         }
@@ -256,6 +268,13 @@ impl SegmentCache {
         );
         g.lru.insert(tick, id);
         g.bytes += bytes;
+        if let Some(old) = supersede
+            && old != id
+            && g.entries.contains_key(&old)
+            && !dead.contains(&old)
+        {
+            dead.push(old);
+        }
         for old in dead {
             g.superseded += 1;
             g.remove_entry(old);
@@ -325,8 +344,12 @@ impl SegmentCache {
             tokens.extend_from_slice(enc.token_ids());
         }
 
+        let supersede = hit
+            .as_ref()
+            .filter(|h| h.tokens.len() - h.ntok <= SUPERSEDE_TAIL_TOKENS)
+            .map(|h| h.entry);
         if tokens.len() <= u32::MAX as usize {
-            self.insert(keys, Arc::from(tokens.as_slice()));
+            self.insert(keys, Arc::from(tokens.as_slice()), supersede);
         }
         Ok((tokens, cached))
     }

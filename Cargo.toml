@@ -41,6 +41,8 @@ members = [
     "deploy/inference-gateway/ext-proc",
 ]
 resolver = "3"
+# Vendored frontend crates (patched below); not workspace members.
+exclude = ["third_party"]
 
 [workspace.package]
 version = "1.5.0"
