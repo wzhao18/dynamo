@@ -52,7 +52,9 @@ const CHECKPOINT_BYTES: usize = 112;
 const ENTRY_BYTES: usize = 128;
 /// A hit entry whose unmatched tail is at most this many tokens is superseded by the new
 /// entry (the tail is typically just the previous turn's generation prompt, which the next
-/// turn replaces by the assistant message). Longer tails (branches, forks) are kept.
+/// turn replaces by the assistant message) and no longer than the matched prefix (a shallow
+/// hit, e.g. two conversations sharing only a system header, never supersedes). Longer tails
+/// (branches, forks) are kept.
 const SUPERSEDE_TAIL_TOKENS: usize = 1024;
 
 /// Snapshot of segment-cache statistics.
@@ -346,7 +348,10 @@ impl SegmentCache {
 
         let supersede = hit
             .as_ref()
-            .filter(|h| h.tokens.len() - h.ntok <= SUPERSEDE_TAIL_TOKENS)
+            .filter(|h| {
+                let tail = h.tokens.len() - h.ntok;
+                tail <= SUPERSEDE_TAIL_TOKENS && h.ntok >= tail
+            })
             .map(|h| h.entry);
         if tokens.len() <= u32::MAX as usize {
             self.insert(keys, Arc::from(tokens.as_slice()), supersede);
