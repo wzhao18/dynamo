@@ -81,6 +81,24 @@ fn tokenizer_cache_bytes(value: Option<&str>) -> usize {
     }
 }
 
+/// Default byte budget of the segment prefix cache (DYN_TOKENIZER_SEG_CACHE_BYTES; 0 disables).
+const DEFAULT_SEG_CACHE_BYTES: usize = 2 << 30;
+/// Default idle TTL in seconds of a segment-cache entry (DYN_TOKENIZER_SEG_CACHE_TTL_S).
+const DEFAULT_SEG_CACHE_TTL_S: f64 = 330.0;
+
+fn segment_cache_config() -> (usize, std::time::Duration) {
+    let bytes = std::env::var("DYN_TOKENIZER_SEG_CACHE_BYTES")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(DEFAULT_SEG_CACHE_BYTES);
+    let ttl = std::env::var("DYN_TOKENIZER_SEG_CACHE_TTL_S")
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(DEFAULT_SEG_CACHE_TTL_S);
+    (bytes, std::time::Duration::from_secs_f64(ttl))
+}
+
 fn tokenizer_cache_token_observer(model: &str) -> crate::tokenizers::CacheTokenUsageFn {
     let cached_tokens = dynamo_runtime::metrics::frontend_perf::TOKENIZER_CACHE_CACHED_TOKENS_TOTAL
         .with_label_values(&[model]);
@@ -101,8 +119,16 @@ fn instrumented_tokenizer_cache(
     cache_extend: bool,
     model: &str,
 ) -> Result<Arc<dyn crate::tokenizers::traits::Tokenizer>> {
+    let (seg_bytes, seg_ttl) = segment_cache_config();
     let cached = crate::tokenizers::CachedTokenizer::new(raw, special_tokens, cache_bytes)
-        .context("failed to initialize tokenizer prefix cache")?;
+        .context("failed to initialize tokenizer prefix cache")?
+        .with_segment_cache(seg_bytes, seg_ttl);
+    tracing::info!(
+        enabled = cached.segment_cache_enabled(),
+        seg_bytes,
+        seg_ttl_s = seg_ttl.as_secs_f64(),
+        "tokenizer segment prefix cache (incremental tokenization of segmented prompts)",
+    );
 
     Ok(Arc::new(
         cached
