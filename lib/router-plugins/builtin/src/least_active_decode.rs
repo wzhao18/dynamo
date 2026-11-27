@@ -30,6 +30,17 @@
 //! continuation turns on their session's rank (25% today), which raises the decode-local prefix
 //! hit and cuts the transferred prompt tokens from ~62% to ~34% of the prompt.
 //!
+//! Options (DPBAL, 2026-11-27):
+//! - `session_affinity: false` places every turn on the least-active rank (pure balance).
+//! - `tie_break: context` breaks equal-count ties by the rank's router-tracked decode KV footprint
+//!   (`decode_cost_blocks`: prompt blocks plus generated blocks so far), lowest first; `rotate`
+//!   (the default) rotates. Both are length-blind: nothing reads `max_tokens` or any expected
+//!   output length.
+//! - `ab_period_secs > 0` alternates the policy in wall-clock blocks for a same-server A/B:
+//!   even blocks (from the first pick) run this policy, odd blocks run the served default
+//!   decode selection (argmin of `decode_cost_blocks + decode_active_request_weight * active`,
+//!   ties rotate), which balances resident KV, not request count. Each pick logs its arm.
+//!
 //! Placement only: no request's computation changes.
 
 use std::collections::HashMap;
@@ -61,6 +72,40 @@ struct Parameters {
     affinity_slack: f64,
     /// Forget a session's rank after this many seconds without a turn.
     session_ttl_secs: u64,
+    /// Keep a session's turns on its previous rank within `affinity_slack` (false: pure balance).
+    session_affinity: bool,
+    /// How equal-count ties are broken.
+    tie_break: TieBreak,
+    /// Same-server A/B: alternate this policy (even blocks) with the served KV-footprint
+    /// selection (odd blocks) every this many seconds; 0 disables.
+    ab_period_secs: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum TieBreak {
+    /// Rotate among the tied ranks in (worker_id, dp_rank) order.
+    Rotate,
+    /// Lowest router-tracked decode KV footprint first; remaining ties rotate.
+    Context,
+}
+
+/// Which arm of a same-server A/B picked a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Arm {
+    /// This policy (always, when the A/B is off).
+    Balance,
+    /// The served default decode selection, emulated: least KV footprint.
+    Footprint,
+}
+
+impl Arm {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Balance => "balance",
+            Self::Footprint => "footprint",
+        }
+    }
 }
 
 impl Default for Parameters {
@@ -68,6 +113,9 @@ impl Default for Parameters {
         Self {
             affinity_slack: 1.0,
             session_ttl_secs: 3600,
+            session_affinity: true,
+            tie_break: TieBreak::Rotate,
+            ab_period_secs: 0,
         }
     }
 }
@@ -91,6 +139,8 @@ enum Reason {
     /// The least-active rank (no session, a new session, or a session moved off an
     /// over-loaded or unavailable rank).
     LeastActive,
+    /// The A/B control arm: least decode KV footprint.
+    Footprint,
 }
 
 impl Reason {
@@ -98,6 +148,7 @@ impl Reason {
         match self {
             Self::Affinity => "affinity",
             Self::LeastActive => "least-active",
+            Self::Footprint => "footprint",
         }
     }
 }
@@ -110,9 +161,13 @@ struct SessionRank {
 /// Placement state, independent of the router types so the replay tests drive it directly.
 struct Placer {
     parameters: Parameters,
+    /// Block-equivalent cost per active request in the A/B control arm (router config).
+    active_request_weight: f64,
     rotation: usize,
     tracked_picks: u64,
     sessions: HashMap<String, SessionRank>,
+    /// Start of A/B block 0 (the first placement).
+    ab_epoch: Option<Instant>,
 }
 
 /// One session-aware placement request.
@@ -125,10 +180,32 @@ impl Placer {
     fn new(parameters: Parameters) -> Self {
         Self {
             parameters,
+            active_request_weight: 0.0,
             rotation: 0,
             tracked_picks: 0,
             sessions: HashMap::new(),
+            ab_epoch: None,
         }
+    }
+
+    /// The A/B arm at `now` (always `Balance` when the A/B is off).
+    fn arm(&mut self, now: Instant) -> Arm {
+        let period = self.parameters.ab_period_secs;
+        if period == 0 {
+            return Arm::Balance;
+        }
+        let epoch = *self.ab_epoch.get_or_insert(now);
+        if (now.saturating_duration_since(epoch).as_secs() / period).is_multiple_of(2) {
+            Arm::Balance
+        } else {
+            Arm::Footprint
+        }
+    }
+
+    /// Among `rows`, rotate in (worker_id, dp_rank) order.
+    fn rotate_pick(&self, ranks: &[WorkerWithDpRank], mut rows: Vec<usize>) -> usize {
+        rows.sort_by_key(|&row| (ranks[row].worker_id, ranks[row].dp_rank));
+        rows[self.rotation % rows.len()]
     }
 
     /// Return the chosen row. `ranks[i]` and `active[i]` describe row `i`; row order is
@@ -141,33 +218,50 @@ impl Placer {
         tracked: bool,
         ranks: &[WorkerWithDpRank],
         active: &[usize],
-    ) -> Option<(usize, Reason)> {
-        if ranks.is_empty() || ranks.len() != active.len() {
+        footprint: &[f64],
+    ) -> Option<(usize, Reason, Arm)> {
+        if ranks.is_empty() || ranks.len() != active.len() || ranks.len() != footprint.len() {
             return None;
         }
+        let arm = self.arm(now);
         let ttl = Duration::from_secs(self.parameters.session_ttl_secs);
         let mean = active.iter().sum::<usize>() as f64 / active.len() as f64;
         let affine = session
             .as_ref()
+            .filter(|_| self.parameters.session_affinity && arm == Arm::Balance)
             .and_then(|session| self.sessions.get(session.id))
             .filter(|entry| now.saturating_duration_since(entry.last_seen) <= ttl)
             .and_then(|entry| ranks.iter().position(|rank| *rank == entry.rank))
             .filter(|&row| active[row] as f64 <= mean + self.parameters.affinity_slack);
 
-        let (row, reason) = match affine {
-            Some(row) => (row, Reason::Affinity),
-            None => {
+        let (row, reason) = match (arm, affine) {
+            (Arm::Footprint, _) => {
+                // The served default decode selection at temperature 0 with no overlap credit.
+                let w = self.active_request_weight;
+                let cost = |row: usize| footprint[row] + w * active[row] as f64;
+                let best = (0..ranks.len()).map(cost).fold(f64::INFINITY, f64::min);
+                let ties: Vec<usize> = (0..ranks.len()).filter(|&row| cost(row) <= best).collect();
+                (self.rotate_pick(ranks, ties), Reason::Footprint)
+            }
+            (Arm::Balance, Some(row)) => (row, Reason::Affinity),
+            (Arm::Balance, None) => {
                 let least = *active.iter().min()?;
                 let mut ties: Vec<usize> = (0..ranks.len())
                     .filter(|&row| active[row] == least)
                     .collect();
-                ties.sort_by_key(|&row| (ranks[row].worker_id, ranks[row].dp_rank));
-                (ties[self.rotation % ties.len()], Reason::LeastActive)
+                if self.parameters.tie_break == TieBreak::Context {
+                    let low = ties
+                        .iter()
+                        .map(|&row| footprint[row])
+                        .fold(f64::INFINITY, f64::min);
+                    ties.retain(|&row| footprint[row] <= low);
+                }
+                (self.rotate_pick(ranks, ties), Reason::LeastActive)
             }
         };
 
         if tracked {
-            if reason == Reason::LeastActive {
+            if reason != Reason::Affinity {
                 self.rotation = self.rotation.wrapping_add(1);
             }
             if let Some(session) = session {
@@ -189,7 +283,7 @@ impl Placer {
                     .retain(|_, entry| now.saturating_duration_since(entry.last_seen) <= ttl);
             }
         }
-        Some((row, reason))
+        Some((row, reason, arm))
     }
 }
 
@@ -216,11 +310,12 @@ impl WorkerPicker for LeastActiveDecodePicker {
             .map(|candidate| candidate.worker())
             .collect();
         let active: Vec<usize> = load.iter().map(|load| load.active_requests()).collect();
+        let footprint: Vec<f64> = load.iter().map(|load| load.decode_cost_blocks()).collect();
         let session = context.session_context().map(|session| Session {
             id: session.session_id(),
             is_final: session.session_final() == Some(true),
         });
-        let (row, reason) = self
+        let (row, reason, arm) = self
             .placer
             .place(
                 Instant::now(),
@@ -228,9 +323,10 @@ impl WorkerPicker for LeastActiveDecodePicker {
                 context.is_tracked(),
                 &ranks,
                 &active,
+                &footprint,
             )
             .ok_or_else(|| WorkerSelectionPolicyError::failed("no eligible worker"))?;
-        log_pick(context, &ranks, &active, row, reason);
+        log_pick(context, &ranks, &active, row, reason, arm);
         Ok(row)
     }
 }
@@ -244,6 +340,7 @@ fn log_pick(
     active: &[usize],
     row: usize,
     reason: Reason,
+    arm: Arm,
 ) {
     let mut order: Vec<usize> = (0..ranks.len()).collect();
     order.sort_by_key(|&i| (ranks[i].worker_id, ranks[i].dp_rank));
@@ -254,6 +351,7 @@ fn log_pick(
         worker_id = ranks[row].worker_id,
         dp_rank = ranks[row].dp_rank,
         reason = reason.as_str(),
+        arm = arm.as_str(),
         active_requests = ?active_sorted,
         "least-active-decode pick"
     );
@@ -267,6 +365,9 @@ fn provider(
     tracing::info!(
         affinity_slack = parameters.affinity_slack,
         session_ttl_secs = parameters.session_ttl_secs,
+        session_affinity = parameters.session_affinity,
+        tie_break = ?parameters.tie_break,
+        ab_period_secs = parameters.ab_period_secs,
         "least-active-decode worker selection active for decode"
     );
     Ok(Arc::new(
@@ -276,7 +377,10 @@ fn provider(
                 worker_type.as_str(),
                 Vec::new(),
                 Box::new(LeastActiveDecodePicker {
-                    placer: Placer::new(parameters),
+                    placer: Placer {
+                        active_request_weight: config.decode_active_request_weight,
+                        ..Placer::new(parameters)
+                    },
                 }),
             )
         },
@@ -304,13 +408,166 @@ mod tests {
         })
     }
 
+    impl Placer {
+        /// Count-only placement (zero KV footprint everywhere), as the original tests drive it.
+        fn place_counts(
+            &mut self,
+            now: Instant,
+            session: Option<Session<'_>>,
+            tracked: bool,
+            ranks: &[WorkerWithDpRank],
+            active: &[usize],
+        ) -> Option<(usize, Reason)> {
+            let zero = vec![0.0; active.len()];
+            self.place(now, session, tracked, ranks, active, &zero)
+                .map(|(row, reason, _)| (row, reason))
+        }
+    }
+
+    #[test]
+    fn context_tie_break_prefers_the_smallest_footprint_among_least_active() {
+        let mut p = Placer::new(Parameters {
+            session_affinity: false,
+            tie_break: TieBreak::Context,
+            ..Parameters::default()
+        });
+        let r = ranks(4);
+        let now = Instant::now();
+        // Ranks 1 and 3 tie on count; rank 3 holds less KV. Rank 0 holds the least KV but
+        // runs more requests: count wins over footprint.
+        assert_eq!(
+            p.place(
+                now,
+                None,
+                true,
+                &r,
+                &[4, 2, 3, 2],
+                &[10.0, 900.0, 50.0, 300.0]
+            ),
+            Some((3, Reason::LeastActive, Arm::Balance))
+        );
+        // Equal footprints still rotate.
+        let picked: Vec<usize> = (0..4)
+            .map(|_| {
+                p.place(now, None, true, &r, &[1, 1, 1, 1], &[5.0; 4])
+                    .unwrap()
+                    .0
+            })
+            .collect();
+        let mut sorted = picked.clone();
+        sorted.sort();
+        assert_eq!(sorted, vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn affinity_off_ignores_the_session_rank() {
+        let mut p = Placer::new(Parameters {
+            session_affinity: false,
+            ..Parameters::default()
+        });
+        let r = ranks(4);
+        let now = Instant::now();
+        assert_eq!(
+            p.place_counts(now, s("a"), true, &r, &[3, 3, 1, 3])
+                .unwrap()
+                .0,
+            2
+        );
+        // With affinity this turn would stay on rank 2 (mean 4, count 5 <= mean + 1).
+        assert_eq!(
+            p.place_counts(now, s("a"), true, &r, &[2, 4, 5, 5]),
+            Some((0, Reason::LeastActive))
+        );
+    }
+
+    #[test]
+    fn ab_blocks_alternate_between_balance_and_footprint() {
+        let mut p = Placer::new(Parameters {
+            session_affinity: false,
+            tie_break: TieBreak::Context,
+            ab_period_secs: 300,
+            ..Parameters::default()
+        });
+        let r = ranks(4);
+        let t0 = Instant::now();
+        let active = [1, 5, 5, 5];
+        let fp = [900.0, 100.0, 200.0, 300.0];
+        // Block 0 (balance): fewest requests.
+        assert_eq!(
+            p.place(t0, None, true, &r, &active, &fp),
+            Some((0, Reason::LeastActive, Arm::Balance))
+        );
+        // Block 1 (footprint control): least KV, although it runs 5 requests.
+        assert_eq!(
+            p.place(t0 + Duration::from_secs(301), None, true, &r, &active, &fp),
+            Some((1, Reason::Footprint, Arm::Footprint))
+        );
+        // Block 2: balance again.
+        assert_eq!(
+            p.place(t0 + Duration::from_secs(601), None, true, &r, &active, &fp)
+                .unwrap()
+                .2,
+            Arm::Balance
+        );
+        // The control arm charges the router's per-request weight when one is configured.
+        p.active_request_weight = 1000.0;
+        assert_eq!(
+            p.place(t0 + Duration::from_secs(901), None, true, &r, &active, &fp),
+            Some((0, Reason::Footprint, Arm::Footprint))
+        );
+    }
+
+    #[test]
+    fn footprint_arm_skips_session_affinity_and_keeps_sessions() {
+        let mut p = Placer::new(Parameters {
+            ab_period_secs: 10,
+            ..Parameters::default()
+        });
+        let r = ranks(4);
+        let t0 = Instant::now();
+        assert_eq!(
+            p.place_counts(t0, s("a"), true, &r, &[3, 3, 1, 3])
+                .unwrap()
+                .0,
+            2
+        );
+        // Control arm: footprint (all zero) ties rotate; the session's rank is not forced.
+        let (_, reason, arm) = p
+            .place(
+                t0 + Duration::from_secs(11),
+                s("a"),
+                true,
+                &r,
+                &[2, 2, 2, 2],
+                &[0.0, 0.0, 9.0, 0.0],
+            )
+            .unwrap();
+        assert_eq!((reason, arm), (Reason::Footprint, Arm::Footprint));
+    }
+
+    #[test]
+    fn parameters_deserialize_tie_break_names() {
+        let t: TieBreak = serde_json_like("context");
+        assert_eq!(t, TieBreak::Context);
+        let t: TieBreak = serde_json_like("rotate");
+        assert_eq!(t, TieBreak::Rotate);
+    }
+
+    fn serde_json_like(name: &str) -> TieBreak {
+        use serde::Deserialize;
+        use serde::de::IntoDeserializer;
+        let d: serde::de::value::StrDeserializer<'_, serde::de::value::Error> =
+            name.into_deserializer();
+        TieBreak::deserialize(d).unwrap()
+    }
+
     #[test]
     fn picks_the_least_active_rank() {
         let mut p = Placer::new(Parameters::default());
         let r = ranks(4);
         let now = Instant::now();
         assert_eq!(
-            p.place(now, None, true, &r, &[5, 3, 4, 6]),
+            p.place_counts(now, None, true, &r, &[5, 3, 4, 6]),
             Some((1, Reason::LeastActive))
         );
     }
@@ -322,7 +579,12 @@ mod tests {
         let r: Vec<_> = ranks(4).into_iter().rev().collect();
         let now = Instant::now();
         let picked: Vec<u32> = (0..8)
-            .map(|_| r[p.place(now, None, true, &r, &[2, 2, 2, 2]).unwrap().0].dp_rank)
+            .map(|_| {
+                r[p.place_counts(now, None, true, &r, &[2, 2, 2, 2])
+                    .unwrap()
+                    .0]
+                    .dp_rank
+            })
             .collect();
         assert_eq!(picked, vec![0, 1, 2, 3, 0, 1, 2, 3]);
     }
@@ -332,7 +594,7 @@ mod tests {
         let mut p = Placer::new(Parameters::default());
         let r = ranks(4);
         let now = Instant::now();
-        p.place(now, s("a"), false, &r, &[0, 0, 0, 0]);
+        p.place_counts(now, s("a"), false, &r, &[0, 0, 0, 0]);
         assert!(p.sessions.is_empty());
         assert_eq!(p.rotation, 0);
     }
@@ -344,22 +606,22 @@ mod tests {
         let now = Instant::now();
         // First turn: least active is rank 2.
         assert_eq!(
-            p.place(now, s("a"), true, &r, &[3, 3, 1, 3]),
+            p.place_counts(now, s("a"), true, &r, &[3, 3, 1, 3]),
             Some((2, Reason::LeastActive))
         );
         // Rank 2 is at mean + 1 (mean 4, count 5): stay, although rank 0 is emptier.
         assert_eq!(
-            p.place(now, s("a"), true, &r, &[2, 4, 5, 5]),
+            p.place_counts(now, s("a"), true, &r, &[2, 4, 5, 5]),
             Some((2, Reason::Affinity))
         );
         // Rank 2 is above mean + 1 (mean 4.25, count 6): move to the least-active rank.
         assert_eq!(
-            p.place(now, s("a"), true, &r, &[2, 4, 6, 5]),
+            p.place_counts(now, s("a"), true, &r, &[2, 4, 6, 5]),
             Some((0, Reason::LeastActive))
         );
         // The session follows its new rank.
         assert_eq!(
-            p.place(now, s("a"), true, &r, &[3, 3, 3, 3]),
+            p.place_counts(now, s("a"), true, &r, &[3, 3, 3, 3]),
             Some((0, Reason::Affinity))
         );
     }
@@ -369,19 +631,25 @@ mod tests {
         let mut p = Placer::new(Parameters {
             affinity_slack: 1.0,
             session_ttl_secs: 10,
+            ..Parameters::default()
         });
         let r = ranks(4);
         let t0 = Instant::now();
-        assert_eq!(p.place(t0, s("a"), true, &r, &[1, 0, 1, 1]).unwrap().0, 1);
+        assert_eq!(
+            p.place_counts(t0, s("a"), true, &r, &[1, 0, 1, 1])
+                .unwrap()
+                .0,
+            1
+        );
         // The session's rank is not a candidate.
         let others = [r[0], r[2], r[3]];
         assert_eq!(
-            p.place(t0, s("a"), false, &others, &[2, 1, 2]),
+            p.place_counts(t0, s("a"), false, &others, &[2, 1, 2]),
             Some((1, Reason::LeastActive))
         );
         // Expired.
         assert_eq!(
-            p.place(
+            p.place_counts(
                 t0 + Duration::from_secs(11),
                 s("a"),
                 false,
@@ -396,7 +664,7 @@ mod tests {
             is_final: true,
         });
         assert_eq!(
-            p.place(t0, fin, true, &r, &[1, 1, 0, 1]),
+            p.place_counts(t0, fin, true, &r, &[1, 1, 0, 1]),
             Some((1, Reason::Affinity))
         );
         assert!(p.sessions.is_empty());
@@ -407,13 +675,14 @@ mod tests {
         let mut p = Placer::new(Parameters {
             affinity_slack: 1.0,
             session_ttl_secs: 1,
+            ..Parameters::default()
         });
         let r = ranks(4);
         let t0 = Instant::now();
-        p.place(t0, s("old"), true, &r, &[0, 0, 0, 0]);
+        p.place_counts(t0, s("old"), true, &r, &[0, 0, 0, 0]);
         let later = t0 + Duration::from_secs(5);
         for _ in 1..PRUNE_EVERY {
-            p.place(later, None, true, &r, &[0, 0, 0, 0]);
+            p.place_counts(later, None, true, &r, &[0, 0, 0, 0]);
         }
         assert!(p.sessions.is_empty());
     }
@@ -425,7 +694,8 @@ mod tests {
             assert!(
                 Parameters {
                     affinity_slack: slack,
-                    session_ttl_secs: 3600
+                    session_ttl_secs: 3600,
+                    ..Parameters::default()
                 }
                 .validate()
                 .is_err()
@@ -436,7 +706,7 @@ mod tests {
     #[test]
     fn empty_candidates_select_nothing() {
         let mut p = Placer::new(Parameters::default());
-        assert_eq!(p.place(Instant::now(), None, true, &[], &[]), None);
+        assert_eq!(p.place_counts(Instant::now(), None, true, &[], &[]), None);
     }
 
     /// Trace replay: arrivals with multi-turn sessions and heavy-tailed decode residencies on
@@ -525,6 +795,7 @@ mod tests {
                     Mode::Random => 0.0,
                 },
                 session_ttl_secs: 3600,
+                ..Parameters::default()
             });
             let mut rng = Rng(99);
             let base = Instant::now();
@@ -560,7 +831,10 @@ mod tests {
                     Mode::Random => (rng.next() % RANKS as u64) as usize,
                     Mode::Policy(_) => {
                         let now = base + Duration::from_secs_f64(turn.t);
-                        placer.place(now, s(&id), true, &ranks, &active).unwrap().0
+                        placer
+                            .place_counts(now, s(&id), true, &ranks, &active)
+                            .unwrap()
+                            .0
                     }
                 };
                 if let Some(&prev) = last_rank.get(&turn.session) {
