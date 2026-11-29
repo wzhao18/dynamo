@@ -41,6 +41,8 @@ members = [
     "deploy/inference-gateway/ext-proc",
 ]
 resolver = "3"
+# Vendored frontend crates (patched below); not workspace members.
+exclude = ["third_party"]
 
 [workspace.package]
 version = "1.5.0"
@@ -214,3 +216,7 @@ lto = "thin"
 inherits = "release"
 debug = true
 strip = false
+
+[patch.crates-io]
+dynamo-tokenizers = { path = "third_party/dynamo-tokenizers-1.8.0" }
+dynamo-renderer = { path = "third_party/dynamo-renderer-5.1.0" }

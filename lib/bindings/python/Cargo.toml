@@ -138,3 +138,7 @@ tracing-subscriber = { version = "0.3", features = ["registry"] }
 inherits = "release"
 debug = true
 strip = false
+
+[patch.crates-io]
+dynamo-tokenizers = { path = "../../../third_party/dynamo-tokenizers-1.8.0" }
+dynamo-renderer = { path = "../../../third_party/dynamo-renderer-5.1.0" }
