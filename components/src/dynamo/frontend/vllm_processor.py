@@ -115,6 +115,51 @@ class _ReasoningUsageAnnotator:
         return annotated
 
 
+_EARLY_CLOSE = os.environ.get("DYN_FE_EARLY_CLOSE", "0") == "1"  # killed (rt-lowlat-ttft d3): off unless set
+
+
+
+# --- stream-end probe (rt-lowlat-ttft third owner, 2026-11-28) ---------------
+# DYN_EOS_DEFER_FREE=1: keep the request's prompt objects alive past the end of
+# the response and release them DYN_EOS_DEFER_S later on the event loop, so
+# their deallocation is off the stream-end path. DYN_EOS_PROF=1 logs the time
+# that release took (= the deallocation cost the stream end would have paid).
+_EOS_FLAG = os.environ.get("DYN_EOS_DEFER_FLAG", "")
+
+
+def _eos_on() -> bool:
+    """DYN_EOS_DEFER_FREE=1, or the flag file DYN_EOS_DEFER_FLAG exists (lets a
+    running worker switch per A/B arm)."""
+    return os.environ.get("DYN_EOS_DEFER_FREE", "0") == "1" or bool(
+        _EOS_FLAG and os.path.exists(_EOS_FLAG)
+    )
+_EOS_PROF = os.environ.get("DYN_EOS_PROF", "0") == "1"
+_EOS_DEFER_S = float(os.environ.get("DYN_EOS_DEFER_S", "0"))
+
+
+def _eos_release(keep, tag, n):
+    t0 = time.perf_counter()
+    keep.clear()
+    if _EOS_PROF:
+        logger.info("EOSPROF %s free_ms=%.3f n_ids=%d", tag, (time.perf_counter() - t0) * 1e3, n)
+
+
+def _eos_defer(keep, tag, n):
+    if not keep:
+        return
+    try:
+        loop = asyncio.get_running_loop()
+        if _EOS_DEFER_S > 0:
+            loop.call_later(_EOS_DEFER_S, _eos_release, keep, tag, n)
+        else:
+            # Next loop iteration: after this generator has returned, so the
+            # runtime already has the end of the stream on its own threads.
+            loop.call_soon(_eos_release, keep, tag, n)
+    except RuntimeError:
+        _eos_release(keep, tag, n)
+# -----------------------------------------------------------------------------
+
+
 def map_finish_reason(raw_reason: str | None) -> FinishReason | None:
     if raw_reason is None:
         return None
@@ -571,18 +616,25 @@ class VllmProcessor:
         Run a single request through the engine. Does pre and post processing on this machine, delegates
         model inference to a backend using the router.
         """
+        keep: list | None = [] if _eos_on() else None
         try:
             with _nvtx.annotate("mm_frontend:generator", color="blue"):
-                async for item in self._generator_inner(request, context=context):
+                async for item in self._generator_inner(
+                    request, context=context, _eos_keep=keep
+                ):
                     yield item
         except VLLMClientError as exc:
             # vLLM 0.27 replaced many request-side ValueError/TypeError raises
             # with this hierarchy. Preserve vLLM's 400/404/422 distinction at
             # Dynamo's HTTP boundary.
             raise vllm_client_error_to_http_error(exc) from exc
+        finally:
+            if keep is not None:
+                keep.append(request)
+                _eos_defer(keep, "frontend", len(keep[0]) if keep and isinstance(keep[0], list) else 0)
 
     async def _generator_inner(
-        self, request: dict[str, Any], context: Any | None = None
+        self, request: dict[str, Any], context: Any | None = None, _eos_keep: list | None = None
     ) -> AsyncGenerator[dict[str, Any], None]:
         request_id = random_uuid()
 
@@ -632,6 +684,8 @@ class VllmProcessor:
         engine_prompt = pre.engine_prompt
         tokens = pre.prompt_token_ids
         guided_decoding = pre.guided_decoding
+        if _eos_keep is not None:
+            _eos_keep.extend([tokens, pre, engine_prompt])
 
         if request_for_sampling.max_completion_tokens is not None:
             max_tokens = request_for_sampling.max_completion_tokens
@@ -741,6 +795,8 @@ class VllmProcessor:
             "annotations": [],
             "routing": request.get("routing"),
         }
+        if _eos_keep is not None:
+            _eos_keep.extend([vllm_preproc, dynamo_preproc])
         if guided_decoding is not None:
             dynamo_preproc["sampling_options"]["guided_decoding"] = guided_decoding
         if reasoning_metadata.engine_reasoning_ended is not None:
@@ -1057,6 +1113,20 @@ class VllmProcessor:
                 envelope["comment"] = [json.dumps(metrics)]
 
                 yield envelope
+                # End the response as soon as every choice has finished: the
+                # worker sends nothing after a choice's finish chunk, and waiting
+                # for its stream to close delayed the client's stream end by
+                # ~3 ms (rt-lowlat-ttft eosdyn1n). DYN_FE_EARLY_CLOSE=0 restores
+                # the old wait.
+                if (
+                    raw_finish_reason
+                    and _EARLY_CLOSE
+                    and not any(
+                        rid in self.output_processor.request_states
+                        for rid in registered_request_ids
+                    )
+                ):
+                    break
             _nvtx.end_range(rng_stream)
         except VLLMClientError:
             # Preserve request-side 400/404/422 errors for generator(), which

@@ -173,6 +173,48 @@ def _rl_init_weights_timeout_s() -> float:
     )
 
 
+
+# --- stream-end probe (rt-lowlat-ttft third owner, 2026-11-28) ---------------
+# DYN_EOS_DEFER_FREE=1: keep the request's prompt objects alive past the end of
+# the response and release them DYN_EOS_DEFER_S later on the event loop, so
+# their deallocation is off the stream-end path. DYN_EOS_PROF=1 logs the time
+# that release took (= the deallocation cost the stream end would have paid).
+_EOS_FLAG = os.environ.get("DYN_EOS_DEFER_FLAG", "")
+
+
+def _eos_on() -> bool:
+    """DYN_EOS_DEFER_FREE=1, or the flag file DYN_EOS_DEFER_FLAG exists (lets a
+    running worker switch per A/B arm)."""
+    return os.environ.get("DYN_EOS_DEFER_FREE", "0") == "1" or bool(
+        _EOS_FLAG and os.path.exists(_EOS_FLAG)
+    )
+_EOS_PROF = os.environ.get("DYN_EOS_PROF", "0") == "1"
+_EOS_DEFER_S = float(os.environ.get("DYN_EOS_DEFER_S", "0"))
+
+
+def _eos_release(keep, tag, n):
+    t0 = time.perf_counter()
+    keep.clear()
+    if _EOS_PROF:
+        logger.info("EOSPROF %s free_ms=%.3f n_ids=%d", tag, (time.perf_counter() - t0) * 1e3, n)
+
+
+def _eos_defer(keep, tag, n):
+    if not keep:
+        return
+    try:
+        loop = asyncio.get_running_loop()
+        if _EOS_DEFER_S > 0:
+            loop.call_later(_EOS_DEFER_S, _eos_release, keep, tag, n)
+        else:
+            # Next loop iteration: after this generator has returned, so the
+            # runtime already has the end of the stream on its own threads.
+            loop.call_soon(_eos_release, keep, tag, n)
+    except RuntimeError:
+        _eos_release(keep, tag, n)
+# -----------------------------------------------------------------------------
+
+
 class _DeferredAbort:
     """Defers engine_client.abort(request_id) until the first engine output.
 
@@ -3385,6 +3427,23 @@ class DecodeWorkerHandler(BaseWorkerHandler):
         self._multimodal_request_processor.validate_multimodal_request(request)
         first_token = True
         first_token_output_seen = False
+        _keep: list = []
+        _defer = _eos_on()
+        if _defer:
+            _keep.append(request.get("token_ids"))
+            request["_eos_keep"] = _keep
+        try:
+            async for chunk in self._generate_impl(request, context, request_id):
+                yield chunk
+        finally:
+            if _defer:
+                request.pop("_eos_keep", None)
+                _eos_defer(_keep, "worker", len(_keep[0] or []) if _keep else 0)
+
+    async def _generate_impl(self, request, context, request_id):
+        routing = request.get("routing") or {}
+        first_token = True
+        first_token_output_seen = False
         with time_and_log_code_section(
             f"[DECODE] request: {request_id} generate"
         ) as decode_timer:
@@ -3599,6 +3658,8 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                     multi_modal_data,
                     mm_processor_kwargs=mm_processor_kwargs,
                 )
+                if "_eos_keep" in request:
+                    request["_eos_keep"].append(prompt)
 
         _apply_nvext_cache_salt(request, prompt)
 
