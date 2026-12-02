@@ -7144,3 +7144,128 @@ class TestBufferedToolPathReasoningSplit:
 
         assert content == '{"city":"Paris"}'
         assert reasoning == "Reasoning here."
+
+
+class TestRendererOptionsForwarding:
+    """The frontend builds its own ModelConfig and OutputProcessor, so it must
+    forward ``--renderer-kwargs`` and the renderer's detokenizer factory the way
+    vLLM's own server does (AsyncLLM passes
+    ``renderer.get_incremental_detokenizer_factory()`` to its OutputProcessor)."""
+
+    def test_renderer_kwargs_forwarded(self, vllm_processor_module):
+        opts = {"fast_split": True, "token_cache_bytes": "512M"}
+        flags = SimpleNamespace(renderer_kwargs=opts)
+        out = vllm_processor_module._renderer_model_config_kwargs(flags)
+        assert out == {"renderer_kwargs": opts}
+        assert out["renderer_kwargs"] is not opts
+
+    @pytest.mark.parametrize(
+        "flags",
+        [
+            None,
+            SimpleNamespace(),
+            SimpleNamespace(renderer_kwargs=None),
+            SimpleNamespace(renderer_kwargs={}),
+        ],
+    )
+    def test_renderer_kwargs_unset_adds_nothing(self, vllm_processor_module, flags):
+        assert vllm_processor_module._renderer_model_config_kwargs(flags) == {}
+
+    def test_renderer_kwargs_rejects_non_mapping(self, vllm_processor_module):
+        flags = SimpleNamespace(renderer_kwargs="fast_split=true")
+        with pytest.raises(ValueError, match="JSON object"):
+            vllm_processor_module._renderer_model_config_kwargs(flags)
+
+    def test_detokenizer_factory_forwarded(self, vllm_processor_module):
+        def factory(tokenizer, request):
+            return None
+
+        renderer = SimpleNamespace(get_incremental_detokenizer_factory=lambda: factory)
+        assert vllm_processor_module._output_processor_kwargs(renderer) == {
+            "detokenizer_factory": factory
+        }
+
+    @pytest.mark.parametrize(
+        "renderer",
+        [
+            SimpleNamespace(),
+            SimpleNamespace(get_incremental_detokenizer_factory=lambda: None),
+        ],
+    )
+    def test_stock_detokenizer_adds_nothing(self, vllm_processor_module, renderer):
+        assert vllm_processor_module._output_processor_kwargs(renderer) == {}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("with_options", [False, True])
+    async def test_chat_engine_factory_wires_renderer_options(
+        self, vllm_processor_module, monkeypatch, tmp_path, with_options
+    ):
+        module = vllm_processor_module
+        captured: dict = {}
+
+        def factory(tokenizer, request):
+            return None
+
+        class _FakeModelConfig:
+            multimodal_config = None
+
+            def __init__(self, **kwargs):
+                captured["model_config"] = kwargs
+
+        class _FakeInputProcessor:
+            def __init__(self, vllm_config):
+                self.renderer = SimpleNamespace(
+                    get_incremental_detokenizer_factory=(
+                        lambda: factory if with_options else None
+                    )
+                )
+
+            def get_tokenizer(self):
+                return object()
+
+        class _FakeOutputProcessor:
+            def __init__(self, tokenizer, **kwargs):
+                captured["output_processor"] = kwargs
+
+        class _FakeVllmProcessor:
+            def __init__(self, *args, **kwargs):
+                self.generator = None
+
+        monkeypatch.setattr(module, "ModelConfig", _FakeModelConfig)
+        monkeypatch.setattr(module, "VllmConfig", lambda **kwargs: object())
+        monkeypatch.setattr(module, "LoadConfig", lambda **kwargs: object())
+        monkeypatch.setattr(module, "CacheConfig", lambda **kwargs: object())
+        monkeypatch.setattr(module, "InputProcessor", _FakeInputProcessor)
+        monkeypatch.setattr(module, "OutputProcessor", _FakeOutputProcessor)
+        monkeypatch.setattr(module, "VllmProcessor", _FakeVllmProcessor)
+        monkeypatch.setattr(module, "_ensure_chat_template", lambda *a, **k: None)
+        monkeypatch.setattr(module, "PythonAsyncEngine", lambda gen, loop: "engine")
+        monkeypatch.setenv("VLLM_MEDIA_CONNECTOR", "dynamo")
+
+        opts = {"fast_split": True, "byte_detokenizer": True}
+        flags = SimpleNamespace(
+            renderer_kwargs=opts if with_options else {},
+            tool_call_parser=None,
+            reasoning_parser=None,
+        )
+        config = SimpleNamespace(
+            preprocess_workers=0,
+            trust_remote_code=True,
+            kv_cache_block_size=None,
+            exclude_tools_when_tool_choice_none=True,
+        )
+        mdc = SimpleNamespace(
+            model_type=lambda: SimpleNamespace(supports_chat=lambda: True),
+            local_dir=lambda: str(tmp_path),
+            runtime_config=lambda: {},
+            name=lambda: "k3",
+        )
+        engine_factory = module.EngineFactory(config, flags)
+        assert await engine_factory.chat_engine_factory(None, mdc, None) == "engine"
+
+        if with_options:
+            assert captured["model_config"]["renderer_kwargs"] == opts
+            assert captured["output_processor"]["detokenizer_factory"] is factory
+        else:
+            assert "renderer_kwargs" not in captured["model_config"]
+            assert "detokenizer_factory" not in captured["output_processor"]

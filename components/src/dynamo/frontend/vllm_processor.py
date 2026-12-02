@@ -460,6 +460,43 @@ def _runtime_config_context_length(mdc: ModelDeploymentCard) -> int | None:
     return context_length
 
 
+def _renderer_model_config_kwargs(flags: Namespace | None) -> dict[str, Any]:
+    """ModelConfig kwargs carrying the frontend's ``--renderer-kwargs``.
+
+    The vLLM renderer reads its options (for Kimi K3: ``fast_split``,
+    ``token_cache_bytes``, ``skip_id_validation``, ``byte_detokenizer``) from
+    ``ModelConfig.renderer_kwargs``. This frontend builds its own ModelConfig,
+    so the flag must be forwarded here or it is silently dropped. Empty when
+    the flag is unset, so vLLM builds without the field are unaffected.
+    """
+    renderer_kwargs = getattr(flags, "renderer_kwargs", None)
+    if not renderer_kwargs:
+        return {}
+    if not isinstance(renderer_kwargs, dict):
+        raise ValueError(
+            f"--renderer-kwargs must be a JSON object, got {renderer_kwargs!r}"
+        )
+    return {"renderer_kwargs": dict(renderer_kwargs)}
+
+
+def _output_processor_kwargs(renderer: Any) -> dict[str, Any]:
+    """OutputProcessor kwargs carrying the renderer's output detokenizer.
+
+    A renderer may pick its own incremental detokenizer (Kimi K3's
+    ``byte_detokenizer`` option); vLLM's AsyncLLM passes it to its
+    OutputProcessor, and this frontend must do the same. Empty when the
+    renderer has no such hook or keeps the stock detokenizers, so vLLM
+    builds whose OutputProcessor lacks the argument are unaffected.
+    """
+    get_factory = getattr(renderer, "get_incremental_detokenizer_factory", None)
+    if get_factory is None:
+        return {}
+    factory = get_factory()
+    if factory is None:
+        return {}
+    return {"detokenizer_factory": factory}
+
+
 def _ensure_chat_template(
     tokenizer: Any, local_dir: str, chat_template_flag: str | None
 ) -> None:
@@ -1746,6 +1783,13 @@ class EngineFactory:
             # worker membership; a cap fixed at build time would go stale.
             "max_logprobs": -1,
         }
+        renderer_model_config_kwargs = _renderer_model_config_kwargs(self.flags)
+        if renderer_model_config_kwargs:
+            model_config_kwargs.update(renderer_model_config_kwargs)
+            logger.info(
+                "vLLM frontend ModelConfig renderer_kwargs=%s",
+                renderer_model_config_kwargs["renderer_kwargs"],
+            )
         context_length = _runtime_config_context_length(mdc)
         if context_length:
             os.environ.setdefault("VLLM_ALLOW_LONG_MAX_MODEL_LEN", "1")
@@ -1809,12 +1853,20 @@ class EngineFactory:
                         stream_interval,
                     )
 
+        output_processor_kwargs = _output_processor_kwargs(input_processor.renderer)
         output_processor = OutputProcessor(
             tokenizer,
             log_stats=False,
             stream_interval=stream_interval,
+            **output_processor_kwargs,
         )
-        logger.info("vLLM OutputProcessor stream_interval=%d", stream_interval)
+        logger.info(
+            "vLLM OutputProcessor stream_interval=%d detokenizer_factory=%s",
+            stream_interval,
+            getattr(
+                output_processor_kwargs.get("detokenizer_factory"), "__name__", None
+            ),
+        )
 
         tool_parser_name = self.flags.tool_call_parser or mdc.runtime_config().get(
             "tool_call_parser"
