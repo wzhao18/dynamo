@@ -146,3 +146,73 @@ fn model_card_tokenizer_ignores_truncation_and_padding() -> anyhow::Result<()> {
         Ok(())
     })
 }
+
+// Kimi K3 renders a chat prompt as segments (control markers that allow special tokens,
+// content that does not), and the preprocessor tokenizes it with `encode_segments`. Every
+// agentic turn resends the whole conversation, so without segment caching each turn
+// re-tokenizes every earlier message (served K3.1 frontend: preprocess p50/p90 62.5/235.6 ms
+// at AgentX sizes, 2.5/7.3 ms once earlier segments were cached). The production tiktoken
+// wrapper must serve a continuation's earlier content segments from the cache and return the
+// ids the bare tokenizer returns.
+#[test]
+fn model_card_tiktoken_caches_earlier_turns_of_a_segmented_prompt() -> anyhow::Result<()> {
+    temp_env::with_vars(CACHE_ENV, || -> anyhow::Result<()> {
+        let model_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../llm/tests/data/sample-models/mock-tiktoken");
+        let card = load_card(&model_dir, TokenizerBackend::Default)?;
+        let reference = dynamo_tokenizers::TikTokenTokenizer::from_file_auto(
+            model_dir.join("tiktoken.model").to_str().unwrap(),
+        )?;
+        let cached = TOKENIZER_CACHE_CACHED_TOKENS_TOTAL.with_label_values(&[&card.display_name]);
+        let uncached =
+            TOKENIZER_CACHE_UNCACHED_TOKENS_TOTAL.with_label_values(&[&card.display_name]);
+        let tokenizer = card.tokenizer()?;
+
+        let system = "you are a coding agent. ".repeat(12);
+        let user = "please read the file and fix the bug. ".repeat(10);
+        let assistant = "i read the file; the loop bound is off by one. ".repeat(8);
+        let tool = "tool output: 42 lines changed, all tests pass. ".repeat(9);
+        // One message: its role marker (control) and its content (ordinary).
+        fn message<'a>(role: &'a str, content: &'a str) -> [EncodeSegment<'a>; 3] {
+            [
+                EncodeSegment::control(role),
+                EncodeSegment::ordinary(content),
+                EncodeSegment::control("<|im_end|>"),
+            ]
+        }
+        let mut first = Vec::new();
+        first.extend(message("<|im_start|>system", &system));
+        first.extend(message("<|im_start|>user", &user));
+        let mut second = first.clone();
+        second.extend(message("<|im_start|>assistant", &assistant));
+        second.extend(message("<|im_start|>tool", &tool));
+
+        let earlier_content_tokens = [&system, &user]
+            .iter()
+            .map(|text| reference.encode_segments(&[EncodeSegment::ordinary(text)]))
+            .collect::<Result<Vec<_>, _>>()?
+            .iter()
+            .map(|encoding| encoding.token_ids().len() as u64)
+            .sum::<u64>();
+
+        for (segments, min_cached) in [(&first, 0), (&second, earlier_content_tokens)] {
+            let before = (cached.get(), uncached.get());
+            let ids = tokenizer.encode_segments(segments)?;
+            assert_eq!(
+                ids.token_ids(),
+                reference.encode_segments(segments)?.token_ids()
+            );
+            let cached_tokens = cached.get() - before.0;
+            let uncached_tokens = uncached.get() - before.1;
+            assert_eq!(
+                cached_tokens + uncached_tokens,
+                ids.token_ids().len() as u64
+            );
+            assert!(
+                cached_tokens >= min_cached,
+                "cached {cached_tokens} < {min_cached} earlier content tokens"
+            );
+        }
+        Ok(())
+    })
+}
