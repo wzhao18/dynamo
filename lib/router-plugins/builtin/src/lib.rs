@@ -11,6 +11,7 @@
 
 mod default;
 pub mod kv_fetch;
+mod least_active_decode;
 mod output_length;
 mod prefill_step_cost;
 pub mod router_modes;
@@ -53,6 +54,7 @@ pub fn register(registry: &mut RouterPluginRegistry) -> Result<(), RouterPluginR
     kv_fetch::register(registry)?;
     sticky_min_load::register(registry)?;
     prefill_step_cost::register(registry)?;
+    least_active_decode::register(registry)?;
     two_tier_cost_fn::register(registry)?;
     thunderagent::register(registry)?;
     output_length::register(registry)?;
@@ -181,6 +183,49 @@ worker_selection:
             "worker_selection:\n  prefill:\n    type: prefill-step-cost\n    parameters: {store_retention: 3600}\n",
         );
         assert!(resolved.is_err(), "unknown parameter must fail");
+    }
+
+    /// `least-active-decode` resolves for the decode role with its parameters. It is opt-in:
+    /// an unselected decode role keeps the default selector.
+    #[test]
+    fn resolves_least_active_decode_yaml_and_is_not_the_default() {
+        let (config, resolved) = resolve(
+            r#"
+worker_selection:
+  decode:
+    type: least-active-decode
+    parameters:
+      session_affinity: true
+      affinity_slack: 1.0
+      tie_break: context
+"#,
+        );
+        let factory = resolved
+            .unwrap()
+            .expect("a configured instance resolves to a factory");
+        factory(WorkerSelectionPolicyContext::new(
+            &SelectionConfig::from(&config),
+            WorkerType::Decode,
+            RoutingPartitionRef::new("model", "default"),
+        ));
+
+        let (_config, resolved) = resolve(
+            "worker_selection:\n  decode:\n    type: least-active-decode\n    parameters: {tie_break: busiest}\n",
+        );
+        assert!(resolved.is_err(), "an unknown tie_break must fail");
+
+        // With only a prefill policy selected, decode resolves as before this policy existed.
+        let mut registry = default_registry();
+        let before = registry
+            .resolve_for_worker_type(&KvRouterConfig::default(), WorkerType::Decode)
+            .unwrap()
+            .is_some();
+        register(&mut registry).unwrap();
+        let after = registry
+            .resolve_for_worker_type(&KvRouterConfig::default(), WorkerType::Decode)
+            .unwrap()
+            .is_some();
+        assert_eq!(before, after);
     }
 
     /// `kvcr` resolves by type name and takes the default's parameters.
