@@ -371,6 +371,43 @@ mod tests {
         let (_server_side, peer) = listener.accept().await.unwrap();
         assert_eq!(peer, client.local_addr().unwrap());
     }
+
+    /// A burst of new connections larger than the old 128 backlog must queue completely
+    /// while the server is not accepting. AgentX warmup opens ~400 connections within ~1 s;
+    /// with a 128 backlog, SYNs past the queue were dropped and the c576 run aborted.
+    /// Holds only where `net.core.somaxconn` (which caps the backlog) is at least 600.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn test_bind_listener_queues_a_600_connection_burst() {
+        let somaxconn = std::fs::read_to_string("/proc/sys/net/core/somaxconn")
+            .ok()
+            .and_then(|value| value.trim().parse::<usize>().ok());
+        if somaxconn.is_some_and(|value| value < 600) {
+            eprintln!("skipped: net.core.somaxconn {somaxconn:?} < 600");
+            return;
+        }
+        let listener = bind_listener("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let connects: Vec<_> = (0..600)
+            .map(|_| {
+                tokio::spawn(async move {
+                    tokio::time::timeout(
+                        std::time::Duration::from_secs(2),
+                        tokio::net::TcpStream::connect(addr),
+                    )
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                })
+            })
+            .collect();
+        let mut held = Vec::with_capacity(connects.len());
+        for connect in connects {
+            if let Some(stream) = connect.await.unwrap() {
+                held.push(stream);
+            }
+        }
+        assert_eq!(held.len(), 600);
+    }
     #[test]
     fn test_listen_socket_addr_accepts_ip_literals() {
         for (host, expected) in [
