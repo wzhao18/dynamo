@@ -1384,6 +1384,86 @@ fn partial_tail_block_is_filtered_after_a_full_block_from_the_same_worker() {
     assert!(normalizer.preprocess_with_reason(next_full, worker).is_ok());
 }
 
+fn gpu_block_removed(block_hashes: &[u64]) -> RawKvEvent {
+    RawKvEvent::BlockRemoved {
+        block_hashes: block_hashes
+            .iter()
+            .copied()
+            .map(BlockHashValue::Unsigned)
+            .collect(),
+        medium: None,
+        group_idx: None,
+        kv_cache_spec_kind: None,
+        kv_cache_spec_sliding_window: None,
+        locality: None,
+        ownership: None,
+    }
+}
+
+/// The engine later removes the partial tails it stored. The index never held them, so
+/// their removals are filtered with the same reason (the Kimi K3.1 hybrid engines logged
+/// ~19K "Failed to find block to remove" warnings per prefill node per hour without this),
+/// while removals of indexed blocks in the same event go through.
+#[test]
+fn removals_of_filtered_partial_tails_are_filtered() {
+    let mut normalizer = ZmqEventNormalizer::new(4);
+    let worker = WorkerWithDpRank::new(7, 0);
+    let other = WorkerWithDpRank::new(8, 0);
+
+    assert!(
+        normalizer
+            .preprocess_with_reason(gpu_block_stored(&[1], &[10, 11, 12, 13], 4), worker)
+            .is_ok()
+    );
+    assert_eq!(
+        normalizer
+            .preprocess_with_reason(gpu_block_stored(&[2], &[14, 15], 2), worker)
+            .err(),
+        Some(ZmqEventFilterReason::PartialBlock)
+    );
+
+    // Another worker's removal of the same hash is not the filtered tail.
+    assert!(
+        normalizer
+            .preprocess_with_reason(gpu_block_removed(&[2]), other)
+            .is_ok()
+    );
+    // A removal that names only the tail is filtered.
+    assert_eq!(
+        normalizer
+            .preprocess_with_reason(gpu_block_removed(&[2]), worker)
+            .err(),
+        Some(ZmqEventFilterReason::PartialBlock)
+    );
+
+    // A mixed removal keeps the indexed block only.
+    assert!(
+        normalizer
+            .preprocess_with_reason(gpu_block_stored(&[3], &[16, 17], 2), worker)
+            .is_err()
+    );
+    match normalizer
+        .preprocess_with_reason(gpu_block_removed(&[1, 3]), worker)
+        .unwrap()
+    {
+        RawKvEvent::BlockRemoved { block_hashes, .. } => {
+            let hashes: Vec<u64> = block_hashes
+                .into_iter()
+                .map(BlockHashValue::into_u64)
+                .collect();
+            assert_eq!(hashes, vec![1]);
+        }
+        _ => panic!("expected BlockRemoved"),
+    }
+
+    // A hash removed once is forgotten: removing it again reaches the index as before.
+    assert!(
+        normalizer
+            .preprocess_with_reason(gpu_block_removed(&[3]), worker)
+            .is_ok()
+    );
+}
+
 /// An undersized block from a worker that has never published a full block is
 /// not a partial tail: it may be a real block-size misconfiguration, so it still
 /// reaches conversion and the existing warning fires.

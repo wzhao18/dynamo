@@ -95,6 +95,10 @@ pub struct ZmqEventNormalizer {
     /// partial tail (vLLM `--prefix-match-unit` below the block size), not a
     /// misconfiguration, and is filtered quietly instead of warned about.
     full_block_workers: FxHashSet<WorkerWithDpRank>,
+    /// Hashes of the partial-tail stores filtered as [`ZmqEventFilterReason::PartialBlock`],
+    /// per worker, so their later removals are filtered too instead of reaching the index
+    /// as unknown blocks.
+    partial_hashes: FxHashSet<(WorkerWithDpRank, u64)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -153,6 +157,7 @@ impl ZmqEventNormalizer {
             cache_namespaces: FxHashMap::default(),
             engine_mm: mm_exclusion::EngineMmState::new(false),
             full_block_workers: FxHashSet::default(),
+            partial_hashes: FxHashSet::default(),
         }
     }
 
@@ -166,6 +171,7 @@ impl ZmqEventNormalizer {
             cache_namespaces: FxHashMap::default(),
             engine_mm: mm_exclusion::EngineMmState::new(false),
             full_block_workers: FxHashSet::default(),
+            partial_hashes: FxHashSet::default(),
         }
     }
 
@@ -286,16 +292,42 @@ impl ZmqEventNormalizer {
         // suppress a size-mismatch warning for the routed group. A clear resets
         // the history: the engine behind this worker may come back with a
         // different block size.
-        match &raw {
-            RawKvEvent::BlockStored { block_size, .. } => {
+        match &mut raw {
+            RawKvEvent::BlockStored {
+                block_size,
+                block_hashes,
+                ..
+            } => {
                 if let Some(reason) = self.filter_partial_block(*block_size, worker) {
+                    for hash in block_hashes.iter() {
+                        self.partial_hashes.insert((worker, hash.into_u64()));
+                    }
                     return Err(reason);
+                }
+                // A full-block store may reuse a hash that named a partial tail before.
+                if !self.partial_hashes.is_empty() {
+                    for hash in block_hashes.iter() {
+                        self.partial_hashes.remove(&(worker, hash.into_u64()));
+                    }
+                }
+            }
+            RawKvEvent::BlockRemoved { block_hashes, .. } => {
+                // The engine later removes the partial tails it stored. The index never
+                // held them, so drop those hashes, and the event when nothing else is left.
+                if !self.partial_hashes.is_empty() && !block_hashes.is_empty() {
+                    block_hashes
+                        .retain(|hash| !self.partial_hashes.remove(&(worker, hash.into_u64())));
+                    if block_hashes.is_empty() {
+                        return Err(ZmqEventFilterReason::PartialBlock);
+                    }
                 }
             }
             RawKvEvent::AllBlocksCleared { .. } => {
                 self.full_block_workers.remove(&worker);
+                self.partial_hashes
+                    .retain(|(known_worker, _)| *known_worker != worker);
             }
-            _ => {}
+            RawKvEvent::Ignored => {}
         }
         if !is_lower_tier {
             self.propagate_cache_namespace(&mut raw, worker)?;
