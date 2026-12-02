@@ -311,9 +311,13 @@ impl<
             .expect("tracked mode always has a request ID")
             .to_string();
 
+        // A router-modelled shared store's resident prefix counts as cached on every worker.
         let prefill_load_hint = self.prefill_load_hint_for(
             request.isl_tokens,
-            response.cached_tokens,
+            crate::prefill_load::store_credited_cached_tokens(
+                response.cached_tokens,
+                request.shared_cache_hits.as_ref(),
+            ),
             request.track_prefill_tokens,
         );
 

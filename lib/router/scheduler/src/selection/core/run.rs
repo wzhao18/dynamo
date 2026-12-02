@@ -43,6 +43,7 @@
 //!   `dropped_book_selection_during_routing_record_frees_booking_and_claim`).
 
 use super::hint::{BookingHint, booking_hint};
+use crate::prefill_load::store_credited_cached_tokens;
 use dynamo_session_affinity::{SessionAffinityMode, validate_dispatch_target};
 
 /// `try_acquire` then `join_initializing` attempts before a commit that finds
@@ -520,7 +521,10 @@ impl SelectionCore {
                 });
             (Some(endpoint), total_kv_blocks)
         };
-        let effective_prefill = effective_prefill_tokens(isl_tokens, response.cached_tokens);
+        let effective_prefill = effective_prefill_tokens(
+            isl_tokens,
+            store_credited_cached_tokens(response.cached_tokens, host_shared_cache_hits.as_ref()),
+        );
         // Hints are composed for bookings only, never for previews. A committed copy that goes
         // unsent fails here, while the booking is still armed, so it is freed.
         let kv_hint = if book {
@@ -565,6 +569,17 @@ impl SelectionCore {
         } else {
             booking
         };
+
+        // A cache the router models from what it routes (the global-prefix store model)
+        // learns the booked prompt now; the lookup above saw the same tokens.
+        if book
+            && allow_cache_credit
+            && prompt.lora_name.is_none_or(str::is_empty)
+            && let (Some(shared_cache), Some(tokens)) =
+                (self.host.cache.shared.as_deref(), prompt.token_ids)
+        {
+            shared_cache.record_routed(tokens, entry.block_size, prompt.cache_namespace);
+        }
 
         if let Some((
             cache_id,

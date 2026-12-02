@@ -22,6 +22,9 @@ pub struct SharedCacheHits {
     /// Shortest run, in blocks, the engine loads from the shared cache; it skips
     /// shorter runs. Zero sets no minimum.
     min_load_blocks: u32,
+    /// Resident prefix length in tokens, when the source knows it more precisely than whole
+    /// blocks (a router-side model of a write-through store). `None` for other sources.
+    resident_prefix_tokens: Option<usize>,
 }
 
 impl SharedCacheHits {
@@ -32,6 +35,7 @@ impl SharedCacheHits {
             ranges,
             total_hits,
             min_load_blocks: 0,
+            resident_prefix_tokens: None,
         }
     }
 
@@ -52,6 +56,30 @@ impl SharedCacheHits {
     pub fn with_min_load_blocks(mut self, min_load_blocks: u32) -> Self {
         self.min_load_blocks = min_load_blocks;
         self
+    }
+
+    /// Set the token-precise length of the resident prefix (see [`Self::resident_prefix_tokens`]).
+    pub fn with_resident_prefix_tokens(mut self, tokens: usize) -> Self {
+        self.resident_prefix_tokens = Some(tokens);
+        self
+    }
+
+    /// Resident prefix length in tokens when the source reports one more precisely than its
+    /// leading block range (for example, a prompt that extends an earlier one past its last
+    /// full block). `None` when the source reports block ranges only.
+    #[inline]
+    pub fn resident_prefix_tokens(&self) -> Option<usize> {
+        self.resident_prefix_tokens
+    }
+
+    /// Leading tokens of an `isl_tokens` prompt this cache holds: the token-precise length
+    /// when the source reports one, else the run of blocks starting at position 0, capped at
+    /// the prompt length.
+    pub fn leading_prefix_tokens(&self, block_size: u32, isl_tokens: usize) -> usize {
+        let tokens = self
+            .resident_prefix_tokens
+            .unwrap_or_else(|| self.loadable_beyond(0) as usize * block_size as usize);
+        tokens.min(isl_tokens)
     }
 
     /// Create from a boolean hit vector (convenience for tests and simple backends).
@@ -170,6 +198,22 @@ mod tests {
         // Adjacent ranges form one run.
         let hits = SharedCacheHits::from_ranges(vec![0..2, 2..4]);
         assert_eq!(hits.loadable_beyond(1), 3);
+    }
+
+    #[test]
+    #[allow(clippy::single_range_in_vec_init)]
+    fn test_shared_cache_leading_prefix_tokens() {
+        let blocks = SharedCacheHits::from_ranges(vec![0..3, 5..8]);
+        assert_eq!(blocks.leading_prefix_tokens(16, 1000), 48);
+        assert_eq!(blocks.leading_prefix_tokens(16, 40), 40);
+        assert_eq!(blocks.resident_prefix_tokens(), None);
+        let precise = SharedCacheHits::from_ranges(vec![0..3]).with_resident_prefix_tokens(53);
+        assert_eq!(precise.leading_prefix_tokens(16, 60), 53);
+        assert_eq!(precise.leading_prefix_tokens(16, 50), 50);
+        assert_eq!(
+            SharedCacheHits::from_ranges(vec![2..4]).leading_prefix_tokens(16, 99),
+            0
+        );
     }
 
     #[test]

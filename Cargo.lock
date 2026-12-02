@@ -3631,6 +3631,7 @@ dependencies = [
  "async-trait",
  "blake3",
  "crossbeam-queue",
+ "dashmap",
  "dynamo-admission",
  "dynamo-kv-events",
  "dynamo-kv-hashing",

@@ -2516,6 +2516,24 @@ impl ModelManager {
                 .map(|c| c.shared_cache_type)
                 .unwrap_or_default()
             {
+                // A policy that models a write-through prefix store (prefill-step-cost
+                // with store_retention_secs > 0) enables the global-prefix model; prefill
+                // routers without another shared cache read it as theirs.
+                dynamo_worker_selection::host::SharedCacheType::None
+                    if worker_type == WorkerType::Prefill =>
+                {
+                    dynamo_scheduler::global_prefix::GlobalPrefixSharedKvCache::from_registry(
+                        is_eagle,
+                    )
+                    .map(|cache| {
+                        tracing::info!(
+                            ttl_secs = dynamo_scheduler::global_prefix::registry()
+                                .map(|registry| registry.ttl_secs()),
+                            "Using the router's global-prefix store model as the prefill shared KV cache"
+                        );
+                        Arc::new(cache) as Arc<dyn dynamo_scheduler::host::SharedKvCache>
+                    })
+                }
                 dynamo_worker_selection::host::SharedCacheType::None => None,
                 dynamo_worker_selection::host::SharedCacheType::Hicache => {
                     let worker_component_name = &endpoint.id().component;

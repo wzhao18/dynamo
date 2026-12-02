@@ -29,6 +29,11 @@ pub trait SharedKvCache: Send + Sync {
         cache_namespace: Option<&str>,
     ) -> Result<SharedCacheHits, KvRouterError>;
 
+    /// Called once for each request the router books, after the booking, with the
+    /// request's tokens. A cache whose contents the router models (rather than queries)
+    /// records the routed prompt here; the default does nothing.
+    fn record_routed(&self, _tokens: &[u32], _block_size: u32, _cache_namespace: Option<&str>) {}
+
     /// Hands the router's session prefix index to the cache so residency events that name
     /// a session can update it. The default ignores the index.
     fn attach_session_prefix_index(&self, _index: Arc<SessionPrefixIndexer>) {}

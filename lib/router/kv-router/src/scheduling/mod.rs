@@ -4,6 +4,10 @@
 pub mod config;
 pub mod policy_config;
 
+/// The router-side model of a global write-through prefix store, which a worker-selection
+/// policy enables (see `dynamo_scheduler::global_prefix`).
+pub use dynamo_scheduler::global_prefix;
+
 // Pre-split paths kept through 1.9 and removed in 1.10; the named list is the inventory in compat.rs.
 #[allow(deprecated)]
 pub use crate::compat::scheduling::{

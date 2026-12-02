@@ -12,6 +12,7 @@
 mod default;
 pub mod kv_fetch;
 mod output_length;
+mod prefill_step_cost;
 pub mod router_modes;
 mod sticky_min_load;
 mod thunderagent;
@@ -51,6 +52,7 @@ pub fn register(registry: &mut RouterPluginRegistry) -> Result<(), RouterPluginR
     // kv_fetch names kvcr as a host, where it is on by default, so it registers with it.
     kv_fetch::register(registry)?;
     sticky_min_load::register(registry)?;
+    prefill_step_cost::register(registry)?;
     two_tier_cost_fn::register(registry)?;
     thunderagent::register(registry)?;
     output_length::register(registry)?;
@@ -150,6 +152,35 @@ worker_selection:
                 partition,
             ));
         }
+    }
+
+    /// `prefill-step-cost` resolves for the prefill role with its parameters, and rejects an
+    /// unknown parameter. Retention 0 leaves the global-prefix store model off.
+    #[test]
+    fn resolves_prefill_step_cost_yaml() {
+        let (config, resolved) = resolve(
+            r#"
+worker_selection:
+  prefill:
+    type: prefill-step-cost
+    parameters:
+      kv_capacity_blocks: 134
+      store_retention_secs: 0
+"#,
+        );
+        let factory = resolved
+            .unwrap()
+            .expect("a configured instance resolves to a factory");
+        factory(WorkerSelectionPolicyContext::new(
+            &SelectionConfig::from(&config),
+            WorkerType::Prefill,
+            RoutingPartitionRef::new("model", "default"),
+        ));
+
+        let (_config, resolved) = resolve(
+            "worker_selection:\n  prefill:\n    type: prefill-step-cost\n    parameters: {store_retention: 3600}\n",
+        );
+        assert!(resolved.is_err(), "unknown parameter must fail");
     }
 
     /// `kvcr` resolves by type name and takes the default's parameters.
