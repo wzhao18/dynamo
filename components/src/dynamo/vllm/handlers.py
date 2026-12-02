@@ -17,7 +17,7 @@ from abc import ABC, abstractmethod
 from collections import deque
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager, closing, nullcontext
+from contextlib import aclosing, asynccontextmanager, closing, nullcontext
 from typing import (
     Any,
     AsyncIterator,
@@ -72,6 +72,10 @@ from dynamo.common.rl import (
     require_lora_unload_request,
 )
 from dynamo.common.utils import nvtx_utils as _nvtx
+from dynamo.common.utils.deferred_release import (
+    DeferredRelease,
+    defer_prompt_free_seconds,
+)
 from dynamo.common.utils.engine_response import normalize_finish_reason
 from dynamo.common.utils.guided_json import reject_nonprogressing_guided_json_ref_cycles
 from dynamo.common.utils.input_params import (
@@ -3539,6 +3543,26 @@ class DecodeWorkerHandler(BaseWorkerHandler):
         self._external_encoder_handoff_consumer: Optional[
             ExternalEncoderHandoffConsumer
         ] = None
+        # DYN_DEFER_PROMPT_FREE_S: free the prompt token ids (one Python list of
+        # ISL ints) after the stream ends rather than on its end path. Only when
+        # enabled is `generate` wrapped, so the default path is unchanged.
+        self._defer_prompt_free_s = defer_prompt_free_seconds()
+        if self._defer_prompt_free_s > 0:
+            self.generate = self._generate_deferring_prompt_free  # type: ignore[method-assign]
+
+    async def _generate_deferring_prompt_free(self, request, context):
+        """`generate`, keeping the request and its prompt token ids alive until
+        DYN_DEFER_PROMPT_FREE_S after the stream ends."""
+        release = DeferredRelease(self._defer_prompt_free_s)
+        try:
+            # Close the inner stream with this one, so a client disconnect
+            # reaches it at once rather than when it is garbage collected.
+            async with aclosing(type(self).generate(self, request, context)) as stream:
+                async for chunk in stream:
+                    yield chunk
+        finally:
+            release.hold(request, request.get("token_ids"))
+            release.release_later()
 
     async def generate(self, request, context):
         normalize_request_token_ids(request)

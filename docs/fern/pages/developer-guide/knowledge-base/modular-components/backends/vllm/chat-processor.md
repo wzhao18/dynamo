@@ -57,6 +57,7 @@ The frontend forwards these renderer and cache settings to vLLM, including an ex
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `DYN_VLLM_STREAM_INTERVAL` | `20` | Number of tokens to accumulate before detokenizing. Higher values improve throughput. The first chunk always emits immediately (interval=1) to minimize time-to-first-token. |
+| `DYN_DEFER_PROMPT_FREE_S` | unset (off) | Seconds after a response ends to free its prompt objects (token ids, request, preprocess results), so a long prompt's deallocation is off the stream-end path. Read by this processor and by the vLLM decode worker. `0.02` was measured on a 120K-token prompt (stream-end tail 6.4 to 4.0 ms). |
 
 ## Tool Calling
 

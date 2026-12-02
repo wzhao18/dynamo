@@ -38,6 +38,7 @@ from dynamo.common.multimodal.mm_kwargs_transfer import (
 )
 from dynamo.common.multimodal.routing_utils import build_mm_routing_info_from_features
 from dynamo.common.utils import nvtx_utils as _nvtx
+from dynamo.common.utils.deferred_release import DeferredRelease
 from dynamo.frontend.frontend_args import FrontendConfig
 from dynamo.llm import ModelCardInstanceId, PythonAsyncEngine, RoutedEngine
 from dynamo.llm.exceptions import (
@@ -1026,18 +1027,31 @@ class VllmProcessor:
         Run a single request through the engine. Does pre and post processing on this machine, delegates
         model inference to a backend using the router.
         """
+        # DYN_DEFER_PROMPT_FREE_S: free the prompt objects after the stream ends.
+        # The holder is passed only when enabled, so the default call is unchanged.
+        release = DeferredRelease.from_env()
+        inner_kwargs = {} if release is None else {"release": release}
         try:
             with _nvtx.annotate("mm_frontend:generator", color="blue"):
-                async for item in self._generator_inner(request, context=context):
+                async for item in self._generator_inner(
+                    request, context=context, **inner_kwargs
+                ):
                     yield item
         except VLLMClientError as exc:
             # vLLM 0.27 replaced many request-side ValueError/TypeError raises
             # with this hierarchy. Preserve vLLM's 400/404/422 distinction at
             # Dynamo's HTTP boundary. A 400 keeps its reason for the client.
             raise vllm_client_error_to_public_error(exc) from exc
+        finally:
+            if release is not None:
+                release.hold(request)
+                release.release_later()
 
     async def _generator_inner(
-        self, request: dict[str, Any], context: Any | None = None
+        self,
+        request: dict[str, Any],
+        context: Any | None = None,
+        release: DeferredRelease | None = None,
     ) -> AsyncGenerator[dict[str, Any], None]:
         """Preprocess a chat request and yield responses from the routed engine.
 
@@ -1084,6 +1098,8 @@ class VllmProcessor:
         engine_prompt = pre.engine_prompt
         tokens = pre.prompt_token_ids
         guided_decoding = pre.guided_decoding
+        if release is not None:
+            release.hold(tokens, pre, engine_prompt)
 
         if request_for_sampling.max_completion_tokens is not None:
             max_tokens = request_for_sampling.max_completion_tokens
@@ -1210,6 +1226,8 @@ class VllmProcessor:
             "eos_token_ids": self._get_eos_token_ids(),
             "annotations": [],
         }
+        if release is not None:
+            release.hold(vllm_preproc, dynamo_preproc)
         if guided_decoding is not None:
             dynamo_preproc["sampling_options"]["guided_decoding"] = guided_decoding
         if reasoning_metadata.engine_reasoning_ended is not None:
