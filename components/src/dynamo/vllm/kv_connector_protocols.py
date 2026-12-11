@@ -135,6 +135,13 @@ class LMCacheMPConnectorProtocol(KvConnectorProtocol):
 KV_CONNECTOR_PROTOCOLS: Dict[str, Type[KvConnectorProtocol]] = {
     "NixlConnector": NixlConnectorProtocol,
     "NeuronNixlConnector": NixlConnectorProtocol,
+    # vLLM's NixlConnector mode classes under their own names (vLLM factory:
+    # NixlConnector + transfer_mode pull/push). Push (P WRITEs into D's blocks,
+    # paired by base request id) uses the same handoff as pull: the prefill
+    # response's kv_transfer_params go to decode unchanged, and both hops carry
+    # the frontend's context id.
+    "NixlPullConnector": NixlConnectorProtocol,
+    "NixlPushConnector": NixlConnectorProtocol,
     "MooncakeConnector": MooncakeConnectorProtocol,
     "LMCacheMPConnector": LMCacheMPConnectorProtocol,
 }

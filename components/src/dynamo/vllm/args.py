@@ -717,6 +717,10 @@ def _set_state_agent_topic(
         events.topic = topic
 
 
+# NixlConnector and vLLM's names for its pull / push mode classes.
+_NIXL_CONNECTOR_NAMES = ("NixlConnector", "NixlPullConnector", "NixlPushConnector")
+
+
 def _uses_nixl_connector(engine_config: AsyncEngineArgs) -> bool:
     """Check if the user-provided --kv-transfer-config uses NixlConnector.
 
@@ -727,13 +731,16 @@ def _uses_nixl_connector(engine_config: AsyncEngineArgs) -> bool:
     kv_cfg = getattr(engine_config, "kv_transfer_config", None)
     if kv_cfg is None:
         return False
-    if kv_cfg.kv_connector == "NixlConnector":
+    if kv_cfg.kv_connector in _NIXL_CONNECTOR_NAMES:
         return True
     # Each entry is a dict like {"kv_connector": "NixlConnector", ...}.
     if kv_cfg.kv_connector in MULTI_CONNECTOR_WRAPPERS:
         extra = kv_cfg.kv_connector_extra_config or {}
         for entry in extra.get("connectors", []):
-            if isinstance(entry, dict) and entry.get("kv_connector") == "NixlConnector":
+            if (
+                isinstance(entry, dict)
+                and entry.get("kv_connector") in _NIXL_CONNECTOR_NAMES
+            ):
                 return True
     return False
 

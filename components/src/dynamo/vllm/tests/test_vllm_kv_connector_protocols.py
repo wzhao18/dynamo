@@ -272,6 +272,25 @@ def test_make_kv_connector_protocol_dispatches_nixl():
     assert isinstance(proto, NixlConnectorProtocol)
 
 
+@pytest.mark.parametrize("name", ["NixlPullConnector", "NixlPushConnector"])
+def test_make_kv_connector_protocol_dispatches_nixl_mode_names(name):
+    """vLLM's NIXL pull / push mode classes use the NIXL handoff (MultiConnector
+    child as in the K3.1 max-throughput recipe)."""
+    assert isinstance(make_kv_connector_protocol(_config(name)), NixlConnectorProtocol)
+    proto = make_kv_connector_protocol(
+        _config(
+            "MultiConnector",
+            kv_connector_extra_config={
+                "connectors": [
+                    {"kv_connector": name, "kv_role": "kv_consumer"},
+                    {"kv_connector": "MooncakeStoreConnector"},
+                ]
+            },
+        )
+    )
+    assert isinstance(proto, NixlConnectorProtocol)
+
+
 def test_make_kv_connector_protocol_dispatches_mooncake(fake_mooncake):
     proto = make_kv_connector_protocol(_config("MooncakeConnector"))
     assert isinstance(proto, MooncakeConnectorProtocol)
