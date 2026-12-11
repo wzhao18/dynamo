@@ -126,7 +126,19 @@ from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.output import CachedRequestData, NewRequestData, SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import CrossAttentionManager
 from vllm.v1.engine.core import EngineCore
-from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec, SlidingWindowSpec
+from vllm.v1.kv_cache_interface import MambaSpec
+
+try:
+    from vllm.v1.kv_cache_interface import FullAttentionSpec, SlidingWindowSpec
+except ImportError:  # vLLM after #61452 (allocation policy moved out of KVCacheSpecs)
+
+    class FullAttentionSpec:  # type: ignore[no-redef]
+        """Placeholder: no spec is an instance, so the benchmark KV warm-up gate
+        (``_kvwarm_*``) reports the layout as unsupported. Serving never reads it."""
+
+    class SlidingWindowSpec:  # type: ignore[no-redef]
+        """Placeholder, as FullAttentionSpec."""
+
 from vllm.v1.request import Request, RequestStatus
 
 from dynamo.common.forward_pass_metrics import (
